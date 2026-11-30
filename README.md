@@ -87,9 +87,15 @@ Linux 与 macOS 一行安装，脚本按系统和架构自动挑选产物，装�
 curl -fsSL https://github.com/gggtttfff/remote-fs/releases/latest/download/remote-fs-install.sh | sh
 ```
 
-装完按提示把 `~/.local/bin` 加进 `PATH`。想换目录或版本，用 `REMOTE_FS_INSTALL_DIR` 和 `REMOTE_FS_VERSION` 两个环境变量。
+Windows 在 PowerShell 里一行安装，装到 `~\.local\bin\remote-fs.exe`，并把该目录写进用户 PATH：
 
-Windows 或需要手动部署时，从 [Releases](https://github.com/gggtttfff/remote-fs/releases) 下载对应平台的压缩包，解压后把 `RemoteFs`（Windows 为 `RemoteFs.exe`）放进 `PATH`。
+```powershell
+irm https://github.com/gggtttfff/remote-fs/releases/latest/download/remote-fs-install.ps1 | iex
+```
+
+装完新开一个终端才生效。想换目录或版本，用 `REMOTE_FS_INSTALL_DIR` 和 `REMOTE_FS_VERSION` 两个环境变量。
+
+需要手动部署时，从 [Releases](https://github.com/gggtttfff/remote-fs/releases) 下载对应平台的压缩包，解压后把 `RemoteFs`（Windows 为 `RemoteFs.exe`）放进 `PATH`。
 
 ## 快速开始
 
