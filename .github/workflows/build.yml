@@ -99,12 +99,25 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: 准备安装脚本
+        run: cp install.sh artifacts/remote-fs-install.sh
+
       - name: 创建 GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*.zip
+          files: |
+            artifacts/*.zip
+            artifacts/remote-fs-install.sh
           generate_release_notes: true
           body: |
+            ## 一键安装
+
+            Linux 与 macOS 直接执行：
+
+            ```bash
+            curl -fsSL https://github.com/gggtttfff/remote-fs/releases/latest/download/remote-fs-install.sh | sh
+            ```
+
             ## 下载说明
 
             | 平台 | 文件 |

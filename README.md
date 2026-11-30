@@ -81,7 +81,15 @@ AI 改远程配置、看日志、在服务器上编译，一次对话里会连�
 
 ## 安装
 
-从 [Releases](https://github.com/gggtttfff/remote-fs/releases) 下载对应平台的压缩包，解压后把 `remote-fs`（Windows 为 `remote-fs.exe`）放进 `PATH`。
+Linux 与 macOS 一行安装，脚本按系统和架构自动挑选产物，装到 `~/.local/bin/remote-fs`：
+
+```bash
+curl -fsSL https://github.com/gggtttfff/remote-fs/releases/latest/download/remote-fs-install.sh | sh
+```
+
+装完按提示把 `~/.local/bin` 加进 `PATH`。想换目录或版本，用 `REMOTE_FS_INSTALL_DIR` 和 `REMOTE_FS_VERSION` 两个环境变量。
+
+Windows 或需要手动部署时，从 [Releases](https://github.com/gggtttfff/remote-fs/releases) 下载对应平台的压缩包，解压后把 `RemoteFs`（Windows 为 `RemoteFs.exe`）放进 `PATH`。
 
 ## 快速开始
 
