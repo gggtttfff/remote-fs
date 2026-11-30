@@ -120,6 +120,8 @@ remote_job_status(jobId="...", stdoutOffset=8192)
 - **`remote_exec` 的路径防护是尽力而为**：能拦显式绝对路径和相对 `..`，但变量拼接、命令替换拦不住。全局 `remoteExecPolicy` 设为 `Deny` 时该工具直接不可用
 - **任务目录不要手动删**：任务文件在 `~/.remote-fs/jobs/<jobId>/`，删掉正在运行任务的目录会让它的状态查询失效
 - **SSH 连不上时**：主机配置了 `agentPort` 且服务器上的 `remote-fs-agent` 在跑，文件读写会走该端口。客户端用主机配置里的 SSH 私钥签名，服务器用 `~/.ssh/authorized_keys` 验签。`agentFirst` 为 true 时直接走备用端口。认证失败和指纹不符不会切换。这条通道承接文件读写、搜索、目录树、移动、复制、改权限、建链接，以及 remote_exec 和任务查询/终止。改文件会用 chmod/chown 把原来的权限和属主补回去。
+- **备用通道的 Agent 需要手动部署**：客户端不会自动往服务器下载或启动它。服务器上先放一份 remote-fs（Linux 用 `curl -fsSL https://github.com/gggtttfff/remote-fs/releases/latest/download/remote-fs-install.sh | sh`），在程序旁边的 `config/config.json` 写 `agentAllowedRoots`（为空则拒绝监听），再执行 `remote-fs listen --port 43336`，要常驻就 `remote-fs listen --install-service --port 43336`（仅 Linux，服务名 `remote-fs-agent`）。客户端主机配置填 `agentPort` 即可。完整步骤见 `SKILL-install.md`。
+
 - **备用通道的重复执行风险**：请求发出后没收到响应时**不会自动重发**，报错信息会说明这一点。此时不要立刻重试写操作，先确认服务器上的实际结果
 - **审计日志**写在 **exe 同级的 `log/`**（JSONL），含完整出入参，排查问题先看这里
 

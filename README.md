@@ -143,6 +143,15 @@ remote-fs hosts fingerprint web1
 
 重启客户端后即可调用。图形界面的「生成 MCP 配置」会按当前程序的真实路径给出同样的片段，复制后自行合并。程序不会改客户端的配置文件。
 
+### 4. 给 AI 客户端装技能
+
+仓库里带了两个技能文件，拷进客户端的技能目录就能用：
+
+| 文件 | 作用 |
+| --- | --- |
+| [`skill/SKILL.md`](skill/SKILL.md) | 日常用 remote-fs 改远程文件、跑命令、长任务时的用法与避坑 |
+| [`skill/SKILL-install.md`](skill/SKILL-install.md) | 装客户端、接入 MCP、在服务器上部署 Agent、排错 |
+
 ## 数据位置
 
 程序目录下三个子目录，拷贝整个目录即可带走：
@@ -202,24 +211,55 @@ Linux / macOS 没有图形界面，用上面的 `hosts` 与 `config` 子命令�
 
 备用端口跑在 **Linux 服务器本机**，直接改本机文件，不经过 SFTP。同一条 TCP 连接会连续承接多次调用。目前承接全部文件工具（读写、按行替换、列举、搜索、目录树、创建、删除、移动、复制、改权限、建链接），以及 `remote_exec` 和任务查询/终止。上传下载仍然只走 SSH。
 
-服务器上：
+### 在服务器上部署 Agent
 
-服务器上注册成系统服务，只需做一次。之后开机、进程退出、替换程序文件都会自己起来，不用再手工执行 listen：
+服务器上的 Agent 就是 remote-fs 自己。**客户端不会自动往服务器下载或启动它**，需要手动放上去一次，之后不用再管。
 
-```bash
-remote-fs listen --install-service --port 43336
-```
+1. 把程序放到服务器上。Linux 服务器直接执行，脚本按架构选产物，装到 `~/.local/bin/remote-fs`：
 
-服务名是 `remote-fs-agent`。允许目录仍放在程序旁边的 `config/config.json`。验签用运行用户的 `~/.ssh/authorized_keys`。
+   ```bash
+   curl -fsSL https://github.com/gggtttfff/remote-fs/releases/latest/download/remote-fs-install.sh | sh
+   ```
 
-备用通道沿用主机配置里的 SSH 私钥签名，不再另配一套密钥。服务器用运行用户的 `~/.ssh/authorized_keys` 验签。界面上只保留原来的「私钥路径」。
+   已经手动下载压缩包的话，解压后把 `RemoteFs` 放到服务器上任意目录并保证可执行。
 
-```json
-"agentPort": 43336,
-"agentFirst": true
-```
+2. 给 Agent 一份配置，放在程序旁边的 `config/config.json`：
 
-`privateKeyPath` 仍指向原来的 SSH 私钥。文件内容仍然是明文，这条通道没有 TLS。
+   ```json
+   {
+     "agentAllowedRoots": ["/var/www"],
+     "agentListenPort": 43336
+   }
+   ```
+
+   `agentAllowedRoots` 为空时拒绝监听，写服务器上真正要改的目录，不要图省事写 `/`。
+
+3. 先前台跑一次确认正常：
+
+   ```bash
+   remote-fs listen --port 43336
+   ```
+
+   要开机自启、进程退出自动拉起（需要能写 `/etc/systemd/system` 的权限）：
+
+   ```bash
+   remote-fs listen --install-service --port 43336
+   ```
+
+   服务名是 `remote-fs-agent`，只支持 Linux。装好之后开机、进程退出、替换程序文件都会自己起来，不用再手工执行 listen。
+
+4. 客户端主机配置里填端口，`privateKeyPath` 仍指向原来的 SSH 私钥：
+
+   ```json
+   "agentPort": 43336,
+   "agentFirst": true
+   ```
+
+   备用通道沿用主机配置里的 SSH 私钥签名，不再另配一套密钥。服务器用运行用户的 `~/.ssh/authorized_keys` 验签。界面上只保留原来的「私钥路径」。
+
+`agentFirst` 不填也能用：SSH 连不上时会在 10 分钟冷却期内自动改走备用端口。
+
+文件内容仍然是明文，这条通道没有 TLS。
 
 ## 日志
 
