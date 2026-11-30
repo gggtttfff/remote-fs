@@ -44,10 +44,10 @@ public sealed class McpStdioServer
     {
         AuditLogger.Info("MCP stdio 服务已启动");
 
-        var reader = new StreamReader(
+        using var reader = new StreamReader(
             Console.OpenStandardInput(), new System.Text.UTF8Encoding(false));
         // 不写 BOM，否则客户端解析首条消息会失败
-        var writer = new StreamWriter(
+        using var writer = new StreamWriter(
             Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false))
         {
             AutoFlush = false,

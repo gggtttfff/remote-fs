@@ -34,19 +34,34 @@ public sealed class SshConnectionFactory
     /// <summary>
     /// 创建并连接 SSH 客户端，指纹通过 <paramref name="fingerprint"/> 返回
     /// </summary>
-    public SshClient CreateSshClient(HostProfile profile, out string fingerprint)
+    public SshClient CreateSshClient(
+        HostProfile profile, out string fingerprint, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var client = new SshClient(BuildConnectionInfo(profile));
         var capture = new HostKeyCapture();
         AttachHostKeyCheck(profile, client, capture);
 
         try
         {
-            client.Connect();
+            if (cancellationToken.CanBeCanceled)
+            {
+                client.ConnectAsync(cancellationToken).GetAwaiter().GetResult();
+            }
+            else
+            {
+                client.Connect();
+            }
+            cancellationToken.ThrowIfCancellationRequested();
         }
         catch (Exception exception)
         {
             client.Dispose();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                AuditLogger.Debug($"已取消主机 {profile.Name} 的 SSH 连接 ({profile.Host}:{profile.Port})");
+                throw new OperationCanceledException($"已取消主机 {profile.Name} 的 SSH 连接", exception, cancellationToken);
+            }
             throw BuildConnectionFailure(profile, capture, exception);
         }
 

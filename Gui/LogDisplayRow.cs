@@ -19,6 +19,10 @@ internal sealed class LogDisplayRow
     private const int PrettyPrintLimit = 100_000;
 
     private const int TruncateDisplay = 20_000;
+    private const int RetainedFieldCharacters = 16 * 1024;
+
+    /// <summary>包含条目、派生字符串及列表引用的保守 UTF-16 内存估算。</summary>
+    public long EstimatedBytes { get; private set; }
 
     private static readonly JsonSerializerOptions PrettyJson = new()
     {
@@ -58,12 +62,13 @@ internal sealed class LogDisplayRow
 
     public static LogDisplayRow Create(LogEntry entry)
     {
-        var hint = DescribeArguments(entry.Arguments);
+        entry = BoundEntry(entry);
+        var hint = DescribeArguments(entry.ArgumentsMetadata ?? entry.Arguments);
         var host = string.IsNullOrEmpty(entry.Host) ? hint.Host : entry.Host;
         var summary = BuildSummary(entry, hint.Target);
         var colors = ColorsFor(entry);
 
-        return new LogDisplayRow(entry)
+        var row = new LogDisplayRow(entry)
         {
             TimeText = FormatTime(entry.Timestamp),
             LevelText = FormatLevel(entry.Level),
@@ -77,6 +82,60 @@ internal sealed class LogDisplayRow
             BackColor = colors.Back,
             ForeColor = colors.Fore
         };
+        row.EstimatedBytes = 256
+            + StringBytes(entry.Timestamp) + StringBytes(entry.Level) + StringBytes(entry.Event)
+            + StringBytes(entry.Message) + StringBytes(entry.Tool) + StringBytes(entry.Host)
+            + StringBytes(entry.Arguments) + StringBytes(entry.Response) + StringBytes(entry.Error)
+            + StringBytes(entry.ArgumentsMetadata)
+            + StringBytes(row.TimeText) + StringBytes(row.LevelText) + StringBytes(row.ToolText)
+            + StringBytes(row.HostText) + StringBytes(row.ElapsedText) + StringBytes(row.ResultText)
+            + StringBytes(row.Target) + StringBytes(row.Summary) + StringBytes(row.SearchText);
+        return row;
+    }
+
+    private static long StringBytes(string? value) => value is null ? 0 : 24L + 2L * value.Length + 8;
+
+    private static LogEntry BoundEntry(LogEntry entry)
+    {
+        if (!TooLong(entry.Timestamp) && !TooLong(entry.Level) && !TooLong(entry.Event)
+            && !TooLong(entry.Message) && !TooLong(entry.Tool) && !TooLong(entry.Host)
+            && !TooLong(entry.Arguments) && !TooLong(entry.Response) && !TooLong(entry.Error))
+        {
+            return entry;
+        }
+
+        var arguments = entry.Arguments is null ? (Text: (string?)null, Metadata: (string?)null)
+            : LogArgumentPreview.Bound(entry.Arguments);
+        return new LogEntry
+        {
+            Timestamp = Bound(entry.Timestamp)!,
+            Level = Bound(entry.Level)!,
+            Event = Bound(entry.Event)!,
+            ProcessId = entry.ProcessId,
+            ElapsedMilliseconds = entry.ElapsedMilliseconds,
+            Success = entry.Success,
+            Message = Bound(entry.Message),
+            Tool = Bound(entry.Tool),
+            Host = Bound(entry.Host),
+            Arguments = arguments.Text,
+            ArgumentsMetadata = entry.ArgumentsMetadata ?? arguments.Metadata,
+            Response = Bound(entry.Response),
+            Error = Bound(entry.Error)
+        };
+
+        static bool TooLong(string? value) => value?.Length > RetainedFieldCharacters;
+
+        static string? Bound(string? value)
+        {
+            if (!TooLong(value))
+            {
+                return value;
+            }
+
+            var length = char.IsHighSurrogate(value![RetainedFieldCharacters - 1])
+                ? RetainedFieldCharacters - 1 : RetainedFieldCharacters;
+            return value[..length] + "… 已截断，完整内容在日志文件中。";
+        }
     }
 
     /// <summary>
@@ -192,7 +251,7 @@ internal sealed class LogDisplayRow
 
         void Append(string? value)
         {
-            if (string.IsNullOrWhiteSpace(value))
+            if (string.IsNullOrWhiteSpace(value) || builder.Length >= SearchLimit)
             {
                 return;
             }
@@ -202,7 +261,7 @@ internal sealed class LogDisplayRow
                 builder.Append('\n');
             }
 
-            builder.Append(value);
+            builder.Append(value.AsSpan(0, Math.Min(value.Length, SearchLimit - builder.Length)));
         }
     }
 
@@ -579,13 +638,14 @@ internal sealed class LogDisplayRow
             return null;
         }
 
-        var line = text.Split('\n', 2)[0].Trim('\r', ' ', '\t');
+        var newline = text.IndexOf('\n');
+        var line = (newline < 0 ? text.AsSpan() : text.AsSpan(0, newline)).Trim("\r \t");
         if (line.Length == 0)
         {
             return null;
         }
 
-        return Clip(line, max);
+        return line[..Math.Min(line.Length, max)].ToString();
     }
 
     private static string JoinNonEmpty(string? left, string? right)

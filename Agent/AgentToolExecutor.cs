@@ -11,14 +11,14 @@ namespace RemoteFs.Agent;
 /// <summary>
 /// 在服务器本机执行文件工具。SSH 不可用时，Windows 端把同一次工具调用转发到这里。
 /// </summary>
-internal sealed partial class AgentToolExecutor
+internal sealed partial class AgentToolExecutor : IDisposable
 {
     private readonly AppConfig _config;
     private readonly PathGuard _guard;
     private readonly HostProfile _localHost;
     private readonly bool _allowEverything;
 
-    public AgentToolExecutor(AppConfig config)
+    public AgentToolExecutor(AppConfig config, CancellationToken serviceCancellationToken = default)
     {
         _config = config;
         _guard = new PathGuard(config);
@@ -28,16 +28,19 @@ internal sealed partial class AgentToolExecutor
             Name = "local",
             AllowedRoots = config.AgentAllowedRoots
         };
+        _serviceCancellationToken = serviceCancellationToken;
+        _serviceStopping = serviceCancellationToken.Register(StopBackgroundJobs);
     }
 
-    public (bool Ok, string Text) Execute(string tool, JsonObject arguments)
+    public (bool Ok, string Text) Execute(string tool, JsonObject arguments, CancellationToken cancellationToken = default)
     {
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var context = new ToolCallContext(arguments);
             if (tool == "remote_exec")
             {
-                return ExecuteCommand(context);
+                return ExecuteCommand(context, cancellationToken);
             }
 
             var text = tool switch
@@ -63,9 +66,16 @@ internal sealed partial class AgentToolExecutor
             };
             return (true, text);
         }
-        catch (Exception exception) when (exception is ArgumentException or UnauthorizedAccessException
-                     or InvalidOperationException or IOException or EncoderFallbackException)
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            AuditLogger.Info($"备用通道调用已取消 tool={tool}");
+            return (false, "状态: 已取消");
+        }
+        catch (Exception exception) when (exception is ArgumentException or UnauthorizedAccessException
+                     or InvalidOperationException or IOException or EncoderFallbackException
+                     or System.ComponentModel.Win32Exception)
+        {
+            AuditLogger.Warn($"备用通道调用失败 tool={tool}: {exception.Message}");
             return (false, exception.Message);
         }
     }

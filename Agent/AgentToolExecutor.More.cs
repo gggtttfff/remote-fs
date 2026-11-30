@@ -171,133 +171,88 @@ internal sealed partial class AgentToolExecutor
         return Truncate(builder.ToString());
     }
 
-    private (bool Ok, string Text) ExecuteCommand(ToolCallContext context)
+    private (bool Ok, string Text) ExecuteCommand(ToolCallContext context, CancellationToken cancellationToken)
     {
         var command = context.RequireString("command");
         var guardHost = _allowEverything ? new HostProfile { Name = "local" } : _localHost;
         _guard.EnsureCommandAllowed(guardHost, command);
         if (context.GetBool("background"))
         {
-            return (true, StartBackground(context, command));
+            return (true, StartBackground(context, command, cancellationToken));
         }
 
-        return RunForeground(context, command);
+        return RunForegroundAsync(context, command, cancellationToken).GetAwaiter().GetResult();
     }
 
-    private (bool Ok, string Text) RunForeground(ToolCallContext context, string command)
+    private string StartBackground(ToolCallContext context, string command, CancellationToken cancellationToken)
     {
-        var timeout = Math.Clamp(context.GetInt("timeout") ?? 60_000, 1_000, 3_600_000);
-        var encodingName = ResolveEncoding(context);
-
-        // 用 bash 而不是 sh：SSH 路径走的是登录用户的 shell，[[ ]] 这类 bash 语法在那边能用，
-        // 备用通道换成 sh 就会出现两条路径行为不一致
-        var shell = File.Exists("/bin/bash") ? "/bin/bash" : "/bin/sh";
-        var start = new ProcessStartInfo
+        if (!OperatingSystem.IsLinux())
         {
-            FileName = shell,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-        start.ArgumentList.Add("-c");
-        start.ArgumentList.Add(command);
-        using var process = Process.Start(start)
-            ?? throw new InvalidOperationException($"无法启动 {shell}");
-
-        // 读原始字节再按指定编码解码。直接让 .NET 按默认 UTF-8 读，
-        // GBK 输出会变成乱码。
-        var stdoutTask = ReadAllBytesAsync(process.StandardOutput.BaseStream);
-        var stderrTask = ReadAllBytesAsync(process.StandardError.BaseStream);
-        var finished = process.WaitForExit(timeout);
-        if (!finished)
-        {
-            process.Kill(entireProcessTree: true);
+            throw new InvalidOperationException("备用通道后台任务需要 Linux 独立进程组支持");
         }
-
-        var stdout = DecodeOutput(stdoutTask.GetAwaiter().GetResult(), encodingName);
-        var stderr = DecodeOutput(stderrTask.GetAwaiter().GetResult(), encodingName);
-        var builder = new StringBuilder();
-        builder.AppendLine($"命令: {command}");
-        builder.AppendLine(finished ? $"退出码: {process.ExitCode}" : "状态: 已超时终止");
-        if (!string.IsNullOrWhiteSpace(stdout))
-        {
-            builder.AppendLine("--- 标准输出 ---");
-            builder.AppendLine(stdout.TrimEnd());
-        }
-
-        if (!string.IsNullOrWhiteSpace(stderr))
-        {
-            builder.AppendLine("--- 标准错误 ---");
-            builder.AppendLine(stderr.TrimEnd());
-        }
-
-        var text = Truncate(builder.ToString());
-        return (finished && process.ExitCode == 0, text);
-    }
-
-    /// <summary>
-    /// 按指定编码解码命令输出。解不出来时退回替换字符，不能让整条命令失败。
-    /// </summary>
-    private static string DecodeOutput(byte[] content, string encodingName)
-    {
-        if (content.Length == 0)
-        {
-            return string.Empty;
-        }
-
-        var decoded = TextEncodingResolver.Decode(content, encodingName, truncated: false);
-        if (decoded.Success)
-        {
-            return decoded.Text ?? string.Empty;
-        }
-
-        var lenient = TextEncodingResolver.ResolveLenient(encodingName) ?? TextEncodingResolver.LenientUtf8;
-        return lenient.GetString(content);
-    }
-
-    /// <summary>
-    /// 读出流的全部字节。Stream 本身没有 ReadToEndAsync，只能自己转存。
-    /// </summary>
-    private static async Task<byte[]> ReadAllBytesAsync(Stream stream)
-    {
-        using var buffer = new MemoryStream();
-        await stream.CopyToAsync(buffer);
-        return buffer.ToArray();
-    }
-
-    private string StartBackground(ToolCallContext context, string command)
-    {
-        var ttlSeconds = Math.Clamp((context.GetInt("ttlMinutes") ?? _config.BackgroundJobTtlMinutes) * 60, 60, 86_400);
+        using var submission = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _serviceCancellationToken);
+        submission.Token.ThrowIfCancellationRequested();
+        var ttlSeconds = (int)Math.Clamp((long)(context.GetInt("ttlMinutes") ?? _config.BackgroundJobTtlMinutes) * 60, 60, 86_400);
         var jobRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".remote-fs", "jobs");
         var jobId = $"job-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..4]}";
         var directory = Path.Combine(jobRoot, jobId);
-        Directory.CreateDirectory(directory);
         var shell = File.Exists("/bin/bash") ? "/bin/bash" : "/bin/sh";
-        var useSetsid = File.Exists("/usr/bin/setsid") || File.Exists("/bin/setsid");
+        ProcessGroupLauncher.EnsureAvailableLocally();
+        const bool useSetsid = true;
         var encodingName = ResolveEncoding(context);
-
-        // cmd / run.sh / watchdog.sh 恒 UTF-8：远端 shell 按字节读这些文件，
-        // 传成 GBK 会把命令本身写坏。只有 out / err 跟随 encoding。
+        EnsureSupportedEncoding(encodingName);
+        Directory.CreateDirectory(directory);
+        // 脚本与命令恒用 UTF-8，只有 out / err 跟随指定编码。
         File.WriteAllText(Path.Combine(directory, "cmd"), command + "\n", new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(directory, "run.sh"), RemoteJobScripts.BuildRunScript(directory, shell, useSetsid), new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(directory, "watchdog.sh"), RemoteJobScripts.BuildWatchdogScript(directory, ttlSeconds), new UTF8Encoding(false));
-
-        // 记录输出编码，作为 MCP 重启后接管遗留任务的依据
         File.WriteAllText(Path.Combine(directory, "encoding"), encodingName + "\n", new UTF8Encoding(false));
 
-        var launch = new ProcessStartInfo
-        {
-            FileName = "/bin/sh",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
+        var launch = new ProcessStartInfo("/bin/sh") { UseShellExecute = false };
         launch.ArgumentList.Add("-c");
         launch.ArgumentList.Add(RemoteJobScripts.BuildLaunchCommand(directory, useSetsid));
-        using var process = Process.Start(launch)
-            ?? throw new InvalidOperationException("无法启动后台任务");
-        process.WaitForExit(5_000);
-        return $"任务已提交: {jobId}{Environment.NewLine}任务目录: {directory}{Environment.NewLine}后续: 用 remote_job_status 拉取输出，用 remote_job_kill 终止。";
+        using var process = Process.Start(launch) ?? throw new InvalidOperationException("无法启动后台任务");
+        var committed = false;
+        try
+        {
+            var elapsed = Stopwatch.StartNew();
+            ProcessGroupIdentity identity;
+            while (!TryReadBackgroundIdentity(directory, out identity, requireReady: true))
+            {
+                submission.Token.ThrowIfCancellationRequested();
+                if (elapsed.ElapsedMilliseconds >= 5_000 || File.Exists(Path.Combine(directory, "exit")))
+                {
+                    throw new InvalidOperationException($"后台任务未能完成独立看护就绪握手 job={jobId}");
+                }
+                Thread.Sleep(20);
+            }
+            RememberBackgroundJob(directory, identity, submission.Token);
+            committed = true;
+            AuditLogger.Info($"备用通道后台任务已提交 job={jobId} pgid={identity.ProcessId} ttl={ttlSeconds}");
+            return $"任务已提交: {jobId}{Environment.NewLine}任务目录: {directory}{Environment.NewLine}后续: 用 remote_job_status 拉取输出，用 remote_job_kill 终止。";
+        }
+        finally
+        {
+            if (!committed)
+            {
+                // 即使取消早于 pid 发布，迟启动的包装器也不能再执行用户命令。
+                File.WriteAllText(Path.Combine(directory, "cancelled"), "1\n", new UTF8Encoding(false));
+                if (!process.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                var cleanup = Stopwatch.StartNew();
+                ProcessGroupIdentity identity;
+                while (!TryReadBackgroundIdentity(directory, out identity) && cleanup.ElapsedMilliseconds < 1_000)
+                {
+                    Thread.Sleep(20);
+                }
+                if (identity.ProcessId > 1)
+                {
+                    KillProcessGroup(identity, "后台任务提交失败清理");
+                }
+            }
+        }
     }
 
     private string JobStatus(ToolCallContext context)
@@ -305,11 +260,23 @@ internal sealed partial class AgentToolExecutor
         var directory = JobDirectory(context.RequireString("jobId"));
         var stdoutOffset = context.GetLong("stdoutOffset") ?? 0;
         var stderrOffset = context.GetLong("stderrOffset") ?? 0;
+        if (stdoutOffset < 0 || stderrOffset < 0)
+        {
+            throw new ArgumentException("stdoutOffset 和 stderrOffset 不能为负数");
+        }
+
         var encodingName = ResolveJobEncoding(directory, context.GetString("encoding"));
-        var stdout = ReadFromOffset(Path.Combine(directory, "out"), stdoutOffset, encodingName);
-        var stderr = ReadFromOffset(Path.Combine(directory, "err"), stderrOffset, encodingName);
+        EnsureSupportedEncoding(encodingName);
         var exitPath = Path.Combine(directory, "exit");
-        var state = File.Exists(exitPath) ? $"已结束（退出码 {File.ReadAllText(exitPath).Trim()}）" : "运行中";
+        var finished = File.Exists(exitPath);
+        var state = DescribeJobState(directory);
+        // 极小预算仍保留控制元数据与一个完整 Unicode 字符，不能截掉 nextOffsets。
+        const int metadataBudget = 256;
+        var characterBudget = (int)Math.Max(4L, (long)_config.MaxOutputCharacters - metadataBudget);
+        var stdout = ReadFromOffset(Path.Combine(directory, "out"), stdoutOffset, encodingName,
+            characterBudget / 2, finished);
+        var stderr = ReadFromOffset(Path.Combine(directory, "err"), stderrOffset, encodingName,
+            characterBudget - characterBudget / 2, finished);
         var builder = new StringBuilder();
         builder.AppendLine($"状态: {state}");
         builder.AppendLine("--- 标准输出 ---");
@@ -318,7 +285,24 @@ internal sealed partial class AgentToolExecutor
         builder.AppendLine("--- 标准错误 ---");
         builder.AppendLine(stderr.Text);
         builder.AppendLine($"nextStderrOffset: {stderr.NextOffset}");
-        return Truncate(builder.ToString());
+        if (stdout.HasMore || stderr.HasMore)
+        {
+            builder.AppendLine("[输出未读完，请使用上述 nextOffsets 继续读取]");
+        }
+        // 分页偏移必须与实际展示的内容一致，不能再从响应末尾截断。
+        return builder.ToString();
+    }
+
+    private static string DescribeJobState(string directory)
+    {
+        var reason = File.Exists(Path.Combine(directory, "timeout")) ? "已超时终止"
+            : File.Exists(Path.Combine(directory, "terminated")) ? "已手动终止" : null;
+        var exitPath = Path.Combine(directory, "exit");
+        if (File.Exists(exitPath))
+        {
+            return $"{reason ?? "已结束"}（退出码 {File.ReadAllText(exitPath).Trim()}）";
+        }
+        return reason ?? "运行中";
     }
 
     /// <summary>
@@ -368,9 +352,7 @@ internal sealed partial class AgentToolExecutor
         var builder = new StringBuilder();
         foreach (var entry in entries)
         {
-            var exitPath = Path.Combine(entry.FullName, "exit");
-            var state = File.Exists(exitPath) ? $"已结束 {File.ReadAllText(exitPath).Trim()}" : "运行中";
-            builder.AppendLine($"{entry.Name}  {state}");
+            builder.AppendLine($"{entry.Name}  {DescribeJobState(entry.FullName)}");
         }
 
         return builder.ToString().TrimEnd();
@@ -379,25 +361,34 @@ internal sealed partial class AgentToolExecutor
     private string JobKill(ToolCallContext context)
     {
         var directory = JobDirectory(context.RequireString("jobId"));
-        var pidText = File.ReadAllText(Path.Combine(directory, "pid")).Trim();
-        if (!int.TryParse(pidText, out var pid))
+        if (!TryReadBackgroundIdentity(directory, out var identity))
         {
-            throw new InvalidOperationException("任务没有可用的 pid");
+            throw new InvalidOperationException("任务没有可用的 pid/starttime 记录");
         }
-
-        var force = context.GetBool("force");
-        var launch = new ProcessStartInfo
+        if (!IsSameProcessGroup(identity))
         {
-            FileName = "/bin/sh",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-        launch.ArgumentList.Add("-c");
-        launch.ArgumentList.Add(RemoteJobScripts.BuildKillCommand(pid, force));
-        using var process = Process.Start(launch)
-            ?? throw new InvalidOperationException("无法终止任务");
-        process.WaitForExit(10_000);
+            _backgroundJobs.TryRemove(directory, out _);
+            return $"任务 {Path.GetFileName(directory)} 已结束或 pid 已复用，未发送信号";
+        }
+        if (!context.GetBool("force"))
+        {
+            if (!SignalProcessGroup(identity, 15, "后台任务 TERM"))
+            {
+                throw new InvalidOperationException("发送 TERM 失败，请检查服务端日志");
+            }
+            var elapsed = Stopwatch.StartNew();
+            while (IsSameProcessGroup(identity) && elapsed.ElapsedMilliseconds < 3_000)
+            {
+                Thread.Sleep(50);
+            }
+        }
+        if (!KillProcessGroup(identity, "后台任务 KILL"))
+        {
+            throw new InvalidOperationException("发送 KILL 失败，请检查服务端日志");
+        }
+        File.WriteAllText(Path.Combine(directory, "terminated"), DateTime.UtcNow.ToString("O"), new UTF8Encoding(false));
+        _backgroundJobs.TryRemove(directory, out _);
+        AuditLogger.Info($"备用通道任务已终止 job={Path.GetFileName(directory)} pgid={identity.ProcessId}");
         return $"已终止任务 {Path.GetFileName(directory)}";
     }
 
@@ -518,38 +509,50 @@ internal sealed partial class AgentToolExecutor
     /// 返回的偏移按实际消耗的字节数推进，与 SSH 路径的语义一致，
     /// 否则 GBK 输出会算错位置导致重复读取或漏读。
     /// </summary>
-    private static (string Text, long NextOffset) ReadFromOffset(string path, long offset, string encodingName)
+    private (string Text, long NextOffset, bool HasMore) ReadFromOffset(
+        string path, long offset, string encodingName, int characterBudget, bool finished)
     {
         if (!File.Exists(path))
         {
-            return (string.Empty, offset);
+            return (string.Empty, offset, false);
         }
 
-        byte[] content;
-        using (var stream = File.OpenRead(path))
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (offset >= stream.Length)
         {
-            if (offset >= stream.Length)
-            {
-                return (string.Empty, offset);
-            }
-
-            if (offset > 0)
-            {
-                stream.Seek(offset, SeekOrigin.Begin);
-            }
-
-            using var buffer = new MemoryStream();
-            stream.CopyTo(buffer);
-            content = buffer.ToArray();
+            return (string.Empty, offset, false);
         }
 
-        var decoded = TextEncodingResolver.Decode(content, encodingName, truncated: false);
-        var text = decoded.Success
-            ? decoded.Text ?? string.Empty
-            : decoded.IsBinary
-                ? $"[二进制内容，{content.Length} 字节，无法以文本展示]"
-                : $"[无法按 {decoded.EncodingName} 解码，{content.Length} 字节]";
-        return (text, offset + content.Length);
+        Span<byte> header = stackalloc byte[4];
+        var headerLength = stream.Read(header);
+        var bom = TextEncodingResolver.DetectBom(header[..headerLength]);
+        var encoding = TextEncodingResolver.ResolveForWrite(bom.EncodingName ?? encodingName);
+        var byteBudget = Math.Max(1, _config.MaxReadBytes);
+        var content = new byte[(int)Math.Min(byteBudget, stream.Length - offset)];
+        stream.Position = offset;
+        var count = stream.ReadAtLeast(content, content.Length, throwOnEndOfStream: false);
+        if (offset == 0 && count < bom.PreambleLength)
+        {
+            throw new InvalidOperationException($"MaxReadBytes={byteBudget} 不足以读取 {path} 的完整 BOM");
+        }
+        var preambleLength = offset == 0 ? bom.PreambleLength : 0;
+        var moreExpected = !finished || offset + count < stream.Length;
+        try
+        {
+            var text = DecodeCompletePrefix(content.AsSpan(preambleLength, count - preambleLength),
+                encoding, characterBudget, moreExpected, out var consumed);
+            if (consumed == 0 && count > preambleLength && offset + count < stream.Length)
+            {
+                throw new InvalidOperationException($"MaxReadBytes={byteBudget} 不足以读取一个完整字符 path={path} offset={offset}");
+            }
+            var nextOffset = offset + preambleLength + consumed;
+            return (text, nextOffset, nextOffset < stream.Length);
+        }
+        catch (DecoderFallbackException exception)
+        {
+            AuditLogger.Warn($"备用任务日志解码失败 path={path} offset={offset} encoding={encodingName}: {exception.Message}");
+            return ($"[无法按 {encodingName} 解码，{count} 字节]", offset + count, offset + count < stream.Length);
+        }
     }
 
     private static bool Exists(string path)

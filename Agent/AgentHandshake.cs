@@ -36,28 +36,28 @@ internal static class AgentHandshake
     }
 
     /// <summary>验签失败时写回错误并返回 false。调用方应关掉连接。</summary>
-    public static bool AuthenticateAsServer(
+    public static async Task<bool> AuthenticateAsServerAsync(
         Stream stream, IReadOnlyList<Renci.SshNet.Security.Key> keys, CancellationToken cancellationToken)
     {
-        var hello = ReadObject(stream, cancellationToken);
+        var hello = await ReadObjectAsync(stream, cancellationToken);
         if (hello?["type"]?.GetValue<string>() != "hello")
         {
-            Write(stream, Fail("需要先完成私钥签名认证"), cancellationToken);
+            await WriteAsync(stream, Fail("需要先完成私钥签名认证"), cancellationToken);
             return false;
         }
 
         var nonce = RandomNumberGenerator.GetBytes(32);
-        Write(stream, new JsonObject
+        await WriteAsync(stream, new JsonObject
         {
             ["type"] = "challenge",
             ["nonce"] = Convert.ToBase64String(nonce)
         }, cancellationToken);
 
-        var answer = ReadObject(stream, cancellationToken);
+        var answer = await ReadObjectAsync(stream, cancellationToken);
         var signatureText = answer?["signature"]?.GetValue<string>();
         if (answer?["type"]?.GetValue<string>() != "authenticate" || string.IsNullOrEmpty(signatureText))
         {
-            Write(stream, Fail("认证材料不完整"), cancellationToken);
+            await WriteAsync(stream, Fail("认证材料不完整"), cancellationToken);
             return false;
         }
 
@@ -68,17 +68,17 @@ internal static class AgentHandshake
         }
         catch (FormatException)
         {
-            Write(stream, Fail("签名不是合法的 Base64"), cancellationToken);
+            await WriteAsync(stream, Fail("签名不是合法的 Base64"), cancellationToken);
             return false;
         }
 
         if (!AgentSshIdentity.VerifyAny(keys, nonce, signature))
         {
-            Write(stream, Fail("私钥签名无法用 authorized_keys 验过"), cancellationToken);
+            await WriteAsync(stream, Fail("私钥签名无法用 authorized_keys 验过"), cancellationToken);
             return false;
         }
 
-        Write(stream, new JsonObject { ["ok"] = true, ["text"] = "已认证" }, cancellationToken);
+        await WriteAsync(stream, new JsonObject { ["ok"] = true, ["text"] = "已认证" }, cancellationToken);
         return true;
     }
 
@@ -94,7 +94,15 @@ internal static class AgentHandshake
 
     private static JsonObject? ReadObject(Stream stream, CancellationToken cancellationToken)
     {
-        var json = AgentFrame.ReadAsync(stream, cancellationToken).GetAwaiter().GetResult();
+        return ReadObjectAsync(stream, cancellationToken).GetAwaiter().GetResult();
+    }
+
+    private static Task WriteAsync(Stream stream, JsonObject message, CancellationToken cancellationToken) =>
+        AgentFrame.WriteAsync(stream, message.ToJsonString(), cancellationToken);
+
+    private static async Task<JsonObject?> ReadObjectAsync(Stream stream, CancellationToken cancellationToken)
+    {
+        var json = await AgentFrame.ReadAsync(stream, cancellationToken, AgentFrame.AuthenticationMaxBytes);
         if (string.IsNullOrWhiteSpace(json))
         {
             return null;

@@ -62,6 +62,8 @@ public sealed class HostEditorForm : Form
     private bool _dirty;
     private HostProfile? _pendingNewHost;
     private NotifyIcon? _trayIcon;
+    private readonly ContextMenuStrip _trayMenu = new();
+    internal ContextMenuStrip TrayContextMenu => _trayMenu;
     private bool _allowExit;
     private bool _trayHintShown;
 
@@ -98,17 +100,16 @@ public sealed class HostEditorForm : Form
     /// </summary>
     private void InitializeTray()
     {
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("显示主界面", null, (_, _) => RestoreFromTray());
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("退出", null, (_, _) => ExitApplication());
+        _trayMenu.Items.Add("显示主界面", null, (_, _) => RestoreFromTray());
+        _trayMenu.Items.Add(new ToolStripSeparator());
+        _trayMenu.Items.Add("退出", null, (_, _) => ExitApplication());
 
         _trayIcon = new NotifyIcon
         {
             Icon = SystemIcons.Application,
             Text = "remote-fs 主机配置",
             Visible = false,
-            ContextMenuStrip = menu
+            ContextMenuStrip = _trayMenu
         };
         _trayIcon.DoubleClick += (_, _) => RestoreFromTray();
     }
@@ -1160,6 +1161,22 @@ public sealed class HostEditorForm : Form
     /// </summary>
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        DisposeTrayResources();
+        base.OnFormClosed(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            DisposeTrayResources();
+        }
+
+        base.Dispose(disposing);
+    }
+
+    private void DisposeTrayResources()
+    {
         if (_trayIcon is not null)
         {
             _trayIcon.Visible = false;
@@ -1167,7 +1184,7 @@ public sealed class HostEditorForm : Form
             _trayIcon = null;
         }
 
-        base.OnFormClosed(e);
+        _trayMenu.Dispose();
     }
 
     private void SetStatus(string? text)

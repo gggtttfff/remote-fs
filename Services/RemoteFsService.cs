@@ -20,6 +20,9 @@ public sealed class RemoteFsService : IDisposable
     private readonly Cache.CacheStore _cacheStore;
     private readonly List<HostProfile> _hostCache;
     private readonly RemoteJobManager _jobManager;
+    private readonly IDisposable _agentPoolRegistration;
+    private readonly object _hostCacheGate = new();
+    private int _disposed;
 
     /// <summary>hosts.json 的变更戳（修改时间与长度混合）。变了就重读配置并丢弃旧连接</summary>
     private long _hostsFileStamp;
@@ -29,14 +32,32 @@ public sealed class RemoteFsService : IDisposable
         _config = config;
         _configStore = configStore;
         _connectionFactory = new SshConnectionFactory(config);
-        _sftpPool = new SftpConnectionPool(_connectionFactory, config);
-        _sshPool = new SshConnectionPool(_connectionFactory, config);
+        // 先完成可能失败的本地配置加载，避免构造失败后遗留池的定时器。
         _pathGuard = new PathGuard(config);
         _cacheStore = new Cache.CacheStore(config);
         _cacheStore.Initialize();
         _hostCache = configStore.LoadHosts();
         _hostsFileStamp = ReadHostsFileStamp();
-        _jobManager = new RemoteJobManager(config, _sftpPool, _sshPool);
+        _sftpPool = new SftpConnectionPool(_connectionFactory, config);
+        try
+        {
+            _sshPool = new SshConnectionPool(_connectionFactory, config);
+            _jobManager = new RemoteJobManager(config, _sftpPool, _sshPool);
+            _agentPoolRegistration = Agent.AgentConnectionPool.Use(config);
+        }
+        catch
+        {
+            if (_jobManager is not null)
+            {
+                DisposeResource(_jobManager, "远程主机任务管理器");
+            }
+            _sftpPool.Dispose();
+            if (_sshPool is not null)
+            {
+                DisposeResource(_sshPool, "SSH 主机连接池");
+            }
+            throw;
+        }
     }
 
     public AppConfig Config => _config;
@@ -67,24 +88,23 @@ public sealed class RemoteFsService : IDisposable
     /// </summary>
     public HostProfile ResolveHost(string? hostName)
     {
-        // 1.1 配置文件改过就先重读：新增、删除、改连接参数都要立刻生效。
-        // MCP 服务是常驻进程，不能要求用户重启客户端
-        var justReloaded = RefreshHostCacheIfChanged();
-
-        var name = ResolveHostName(hostName);
-
-        // 1.2 再看缓存；刚才没重读过而这里又没命中，才需要再读一次兜底
-        try
+        lock (_hostCacheGate)
         {
-            return _configStore.RequireHost(name, _hostCache);
-        }
-        catch (KeyNotFoundException)
-        {
-            if (!justReloaded)
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            var justReloaded = RefreshHostCacheIfChanged();
+            var name = ResolveHostName(hostName);
+            try
             {
-                RefreshHostCache();
+                return _configStore.RequireHost(name, _hostCache);
             }
-            return _configStore.RequireHost(name, _hostCache);
+            catch (KeyNotFoundException)
+            {
+                if (!justReloaded)
+                {
+                    RefreshHostCache();
+                }
+                return _configStore.RequireHost(name, _hostCache);
+            }
         }
     }
 
@@ -160,8 +180,9 @@ public sealed class RemoteFsService : IDisposable
             var dropped = _sftpPool.InvalidateAll();
             var droppedSsh = _sshPool.InvalidateAll();
             Agent.AgentConnectionPool.InvalidateAll();
+            Agent.SshRouteCache.Clear();
             AuditLogger.Info(
-                $"主机配置已变更，重新读取到 {reloaded.Count} 台主机，丢弃 {dropped} 条 SFTP 连接、{droppedSsh} 条 SSH 连接");
+                $"主机配置已变更 [{string.Join(", ", reloaded.Select(host => host.Name))}]，重新读取到 {reloaded.Count} 台主机，退役 {dropped} 条 SFTP 连接、{droppedSsh} 条 SSH 连接");
             return true;
         }
         catch (Exception exception)
@@ -413,16 +434,42 @@ public sealed class RemoteFsService : IDisposable
 
     public void Dispose()
     {
-        // 先终止任务再关闭连接池：清理阶段还要连远程下发终止信号。
-        // killJobsOnExit 关掉时任务留着继续跑，下次启动按远端目录接管
-        if (_config.KillJobsOnExit)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
-            _jobManager.KillAllStarted();
+            return;
         }
+        try
+        {
+            // 清理任务仍需连接池，先收任务再停止各池的空闲回收器。
+            if (_config.KillJobsOnExit)
+            {
+                _jobManager.KillAllStarted();
+            }
+        }
+        catch (Exception exception)
+        {
+            AuditLogger.Warn($"退出时终止远程主机任务失败，继续释放连接: {exception.Message}");
+        }
+        finally
+        {
+            DisposeResource(_jobManager, "远程主机任务管理器");
+            DisposeResource(_sftpPool, "SFTP 主机连接池");
+            DisposeResource(_sshPool, "SSH 主机连接池");
+            DisposeResource(_agentPoolRegistration, "备用主机连接池");
+            Agent.SshRouteCache.Clear();
+        }
+    }
 
-        _jobManager.Dispose();
-        _sftpPool.Dispose();
-        _sshPool.Dispose();
+    private static void DisposeResource(IDisposable resource, string name)
+    {
+        try
+        {
+            resource.Dispose();
+        }
+        catch (Exception exception)
+        {
+            AuditLogger.Warn($"释放{name}失败: {exception.Message}");
+        }
     }
 }
 

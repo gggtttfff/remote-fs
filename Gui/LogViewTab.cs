@@ -12,6 +12,8 @@ public sealed class LogViewTab : UserControl
 {
     /// <summary>内存中最多保留的日志条数</summary>
     private const int MaxEntries = 20_000;
+    private const long MaxRetainedBytes = 32L * 1024 * 1024;
+    internal long RetainedLogBytes { get; private set; }
 
     /// <summary>打开时加载的历史日志字节数</summary>
     private const long TailBytes = 5 * 1024 * 1024;
@@ -25,6 +27,8 @@ public sealed class LogViewTab : UserControl
     ];
 
     private LogFileReader _reader;
+    private readonly string _logFilePath;
+    private readonly long _maximumRetainedBytes;
     private readonly List<LogDisplayRow> _all = new();
     private readonly List<LogDisplayRow> _visible = new();
 
@@ -43,6 +47,7 @@ public sealed class LogViewTab : UserControl
     private readonly ToolTip _toolTip = new();
     private readonly System.Windows.Forms.Timer _refreshTimer = new();
     private readonly System.Windows.Forms.Timer _searchTimer = new();
+    private readonly ContextMenuStrip _listMenu = new();
     private SplitContainer _split = new();
 
     private LogLevel _minimumLevel = LogLevel.Debug;
@@ -54,11 +59,18 @@ public sealed class LogViewTab : UserControl
     private bool _splitterReady;
     private bool _fittingColumn;
 
-    public LogViewTab(ConfigStore configStore)
+    public LogViewTab(ConfigStore configStore) : this(configStore, AuditLoggerPath())
+    {
+    }
+
+    internal LogViewTab(ConfigStore configStore, string logFilePath, long maximumRetainedBytes = MaxRetainedBytes)
     {
         // 构造参数留给宿主，日志页本身只读磁盘上的日志文件
         _ = configStore;
-        _reader = new LogFileReader(AuditLoggerPath());
+        ArgumentOutOfRangeException.ThrowIfLessThan(maximumRetainedBytes, 512L * 1024);
+        _maximumRetainedBytes = maximumRetainedBytes;
+        _logFilePath = logFilePath;
+        _reader = new LogFileReader(_logFilePath);
 
         InitializeLayout();
         BindEvents();
@@ -287,6 +299,15 @@ public sealed class LogViewTab : UserControl
     private void BindEvents()
     {
         _listView.RetrieveVirtualItem += OnRetrieveVirtualItem;
+        // 列表句柄晚于页面句柄创建：首屏条数在页面句柄就绪时会被跳过，这里补挂一次
+        _listView.HandleCreated += (_, _) =>
+        {
+            SetVirtualCount(resetCache: true);
+            if (_followEnabled)
+            {
+                ScrollToBottom();
+            }
+        };
         _listView.SelectedIndexChanged += (_, _) => ShowDetail();
         _listView.Resize += (_, _) => FitSummaryColumn();
         _listView.ColumnWidthChanged += (_, e) =>
@@ -313,10 +334,9 @@ public sealed class LogViewTab : UserControl
             _listView.SelectedIndices.Add(hit.Item.Index);
         };
 
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("复制摘要", null, (_, _) => CopySummary());
-        menu.Items.Add("复制详情", null, (_, _) => CopyDetail());
-        _listView.ContextMenuStrip = menu;
+        _listMenu.Items.Add("复制摘要", null, (_, _) => CopySummary());
+        _listMenu.Items.Add("复制详情", null, (_, _) => CopyDetail());
+        _listView.ContextMenuStrip = _listMenu;
 
         _levelFilter.SelectedIndexChanged += (_, _) =>
         {
@@ -413,6 +433,10 @@ public sealed class LogViewTab : UserControl
             _refreshTimer.Dispose();
             _searchTimer.Dispose();
             _toolTip.Dispose();
+            _listMenu.Dispose();
+            _all.Clear();
+            _visible.Clear();
+            RetainedLogBytes = 0;
         };
     }
 
@@ -476,9 +500,12 @@ public sealed class LogViewTab : UserControl
     private void LoadInitialEntries()
     {
         _all.Clear();
+        RetainedLogBytes = 0;
         foreach (var entry in _reader.ReadTail(TailBytes))
         {
-            _all.Add(LogDisplayRow.Create(entry));
+            var row = LogDisplayRow.Create(entry);
+            _all.Add(row);
+            RetainedLogBytes += row.EstimatedBytes;
         }
 
         TrimEntries();
@@ -491,7 +518,7 @@ public sealed class LogViewTab : UserControl
     /// </summary>
     private void ReloadFromDisk()
     {
-        _reader = new LogFileReader(AuditLoggerPath());
+        _reader = new LogFileReader(_logFilePath);
         LoadInitialEntries();
     }
 
@@ -519,6 +546,10 @@ public sealed class LogViewTab : UserControl
             }
 
             _all.AddRange(created);
+            foreach (var row in created)
+            {
+                RetainedLogBytes += row.EstimatedBytes;
+            }
             if (TrimEntries())
             {
                 var stick = _followEnabled && wasAtBottom;
@@ -605,12 +636,20 @@ public sealed class LogViewTab : UserControl
     /// </summary>
     private bool TrimEntries()
     {
-        if (_all.Count <= MaxEntries)
+        var removed = 0;
+        while (removed < _all.Count
+            && (_all.Count - removed > MaxEntries || RetainedLogBytes > _maximumRetainedBytes))
+        {
+            RetainedLogBytes -= _all[removed].EstimatedBytes;
+            removed++;
+        }
+
+        if (removed == 0)
         {
             return false;
         }
 
-        _all.RemoveRange(0, _all.Count - MaxEntries);
+        _all.RemoveRange(0, removed);
         return true;
     }
 
@@ -782,6 +821,7 @@ public sealed class LogViewTab : UserControl
     private void ClearView()
     {
         _all.Clear();
+        RetainedLogBytes = 0;
         _visible.Clear();
         SetVirtualCount(resetCache: true);
         _detailBox.Clear();

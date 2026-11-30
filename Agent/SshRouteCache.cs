@@ -35,8 +35,13 @@ internal static class SshRouteCache
         DateTime until;
         lock (Gate)
         {
-            if (!DownUntilUtc.TryGetValue(profile.Name, out until) || until <= DateTime.UtcNow)
+            if (!DownUntilUtc.TryGetValue(profile.Name, out until))
             {
+                return;
+            }
+            if (until <= DateTime.UtcNow)
+            {
+                DownUntilUtc.Remove(profile.Name);
                 return;
             }
         }
@@ -55,6 +60,7 @@ internal static class SshRouteCache
             return;
         }
 
+        PruneExpired();
         var until = DateTime.UtcNow.Add(DownCooldown);
         lock (Gate)
         {
@@ -71,6 +77,38 @@ internal static class SshRouteCache
         lock (Gate)
         {
             DownUntilUtc.Remove(hostName);
+        }
+    }
+
+    /// <summary>配置变化后旧主机的冷却状态不再适用。</summary>
+    public static void Clear()
+    {
+        lock (Gate)
+        {
+            DownUntilUtc.Clear();
+        }
+    }
+
+    public static void PruneExpired()
+    {
+        var now = DateTime.UtcNow;
+        lock (Gate)
+        {
+            List<string>? expired = null;
+            foreach (var entry in DownUntilUtc)
+            {
+                if (entry.Value <= now)
+                {
+                    (expired ??= new List<string>()).Add(entry.Key);
+                }
+            }
+            if (expired is not null)
+            {
+                foreach (var hostName in expired)
+                {
+                    DownUntilUtc.Remove(hostName);
+                }
+            }
         }
     }
 }

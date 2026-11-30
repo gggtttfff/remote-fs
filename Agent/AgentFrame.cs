@@ -4,20 +4,22 @@ using System.Text;
 namespace RemoteFs.Agent;
 
 /// <summary>
-/// 备用通道的帧：4 字节大端长度 + UTF-8 JSON。一条连接只传一帧请求和一帧响应。
+/// 备用通道的帧：4 字节大端长度 + UTF-8 JSON。同一连接串行传输请求与响应。
 /// </summary>
 internal static class AgentFrame
 {
     /// <summary>单帧上限。工具参数里的文件内容会整段进来，留出比默认读取上限更大的余量。</summary>
     public const int MaxBytes = 32 * 1024 * 1024;
+    public const int AuthenticationMaxBytes = 16 * 1024;
 
     public static async Task WriteAsync(Stream stream, string json, CancellationToken cancellationToken)
     {
-        var payload = Encoding.UTF8.GetBytes(json);
-        if (payload.Length is <= 0 or > MaxBytes)
+        var maximumByteCount = (long)json.Length * 3;
+        if (json.Length == 0 || (maximumByteCount > MaxBytes && Encoding.UTF8.GetByteCount(json) > MaxBytes))
         {
-            throw new InvalidOperationException($"帧长度 {payload.Length} 超出 1 到 {MaxBytes} 字节");
+            throw new InvalidOperationException($"帧长度超出 1 到 {MaxBytes} 字节");
         }
+        var payload = Encoding.UTF8.GetBytes(json);
 
         var header = new byte[4];
         BinaryPrimitives.WriteInt32BigEndian(header, payload.Length);
@@ -29,7 +31,33 @@ internal static class AgentFrame
     /// <summary>
     /// 读一帧。对端正常关闭且一个字节都没读到时返回 null。
     /// </summary>
-    public static async Task<string?> ReadAsync(Stream stream, CancellationToken cancellationToken)
+    public static async Task<string?> ReadAsync(
+        Stream stream, CancellationToken cancellationToken, int maximumBytes = MaxBytes)
+    {
+        var header = new byte[4];
+        if (!await ReadExactAsync(stream, header, allowEmpty: true, cancellationToken))
+        {
+            return null;
+        }
+
+        var length = BinaryPrimitives.ReadInt32BigEndian(header);
+        if (length <= 0 || length > maximumBytes)
+        {
+            throw new InvalidOperationException($"帧长度 {length} 非法");
+        }
+
+        var payload = new byte[length];
+        if (!await ReadExactAsync(stream, payload, allowEmpty: false, cancellationToken))
+        {
+            throw new InvalidOperationException("连接在帧中间断开");
+        }
+
+        return Encoding.UTF8.GetString(payload);
+    }
+
+    /// <summary>先校验帧头并取得预算，再分配正文；处理失败时也归还预算。</summary>
+    public static async Task<AgentRequestFrame?> ReadRequestAsync(
+        Stream stream, AgentFrameBudget budget, CancellationToken cancellationToken)
     {
         var header = new byte[4];
         if (!await ReadExactAsync(stream, header, allowEmpty: true, cancellationToken))
@@ -43,13 +71,18 @@ internal static class AgentFrame
             throw new InvalidOperationException($"帧长度 {length} 非法");
         }
 
-        var payload = new byte[length];
-        if (!await ReadExactAsync(stream, payload, allowEmpty: false, cancellationToken))
+        var reservation = await budget.ReserveAsync(length, cancellationToken);
+        try
         {
-            throw new InvalidOperationException("连接在帧中间断开");
+            var payload = new byte[length];
+            await ReadExactAsync(stream, payload, allowEmpty: false, cancellationToken);
+            return new AgentRequestFrame(Encoding.UTF8.GetString(payload), reservation);
         }
-
-        return Encoding.UTF8.GetString(payload);
+        catch
+        {
+            reservation.Dispose();
+            throw;
+        }
     }
 
     private static async Task<bool> ReadExactAsync(

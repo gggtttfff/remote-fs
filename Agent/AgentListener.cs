@@ -11,6 +11,10 @@ namespace RemoteFs.Agent;
 /// </summary>
 public static class AgentListener
 {
+    internal const int MaximumConnections = 16;
+    internal const int InflightFrameBytes = 64 * 1024 * 1024;
+    internal const int ResponseWriteTimeoutMilliseconds = 120_000;
+
     public static async Task<int> RunAsync(AppConfig config, int port, CancellationToken cancellationToken)
     {
         IReadOnlyList<Renci.SshNet.Security.Key> authorizedKeys;
@@ -37,7 +41,11 @@ public static class AgentListener
             return 1;
         }
 
-        var executor = new AgentToolExecutor(config);
+        using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var connectionSlots = new SemaphoreSlim(MaximumConnections, MaximumConnections);
+        using var executor = new AgentToolExecutor(config, shutdown.Token);
+        var frameBudget = new AgentFrameBudget(InflightFrameBytes);
+        var sessions = new HashSet<Task>();
         var listener = new TcpListener(IPAddress.Any, port);
         listener.Start();
         Console.WriteLine($"备用通道已监听 0.0.0.0:{port}");
@@ -58,13 +66,23 @@ public static class AgentListener
                     break;
                 }
 
-                // 每条连接独立处理，一台客户端卡住不影响下一次调用
-                _ = Task.Run(() => HandleClient(client, authorizedKeys, executor, cancellationToken));
+                if (!connectionSlots.Wait(0))
+                {
+                    client.Dispose();
+                    AuditLogger.Warn($"备用通道连接已达上限 {MaximumConnections}，拒绝新连接");
+                    continue;
+                }
+
+                sessions.RemoveWhere(task => task.IsCompleted);
+                sessions.Add(HandleClientAsync(client, authorizedKeys, executor, frameBudget,
+                    connectionSlots, shutdown.Token));
             }
         }
         finally
         {
             listener.Stop();
+            shutdown.Cancel();
+            await Task.WhenAll(sessions);
         }
 
         return 0;
@@ -85,10 +103,12 @@ public static class AgentListener
         return config.AgentListenPort > 0 ? config.AgentListenPort : 43336;
     }
 
-    private static void HandleClient(
+    private static async Task HandleClientAsync(
         TcpClient client,
         IReadOnlyList<Renci.SshNet.Security.Key> authorizedKeys,
         AgentToolExecutor executor,
+        AgentFrameBudget frameBudget,
+        SemaphoreSlim connectionSlots,
         CancellationToken cancellationToken)
     {
         using (client)
@@ -97,77 +117,112 @@ public static class AgentListener
             {
                 client.NoDelay = true;
                 using var stream = client.GetStream();
-                using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                idle.CancelAfter(TimeSpan.FromMinutes(2));
-                if (!AgentHandshake.AuthenticateAsServer(stream, authorizedKeys, idle.Token))
+                using (var authentication = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                 {
-                    AuditLogger.Warn("备用通道公钥认证失败");
-                    return;
+                    authentication.CancelAfter(TimeSpan.FromSeconds(30));
+                    if (!await AgentHandshake.AuthenticateAsServerAsync(stream, authorizedKeys, authentication.Token))
+                    {
+                        AuditLogger.Warn("备用通道公钥认证失败");
+                        return;
+                    }
                 }
 
                 while (!cancellationToken.IsCancellationRequested)
                 {
                     using var requestIdle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     requestIdle.CancelAfter(TimeSpan.FromMinutes(10));
-                    string? requestJson;
-                    try
-                    {
-                        requestJson = AgentFrame.ReadAsync(stream, requestIdle.Token).GetAwaiter().GetResult();
-                    }
-                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-                    {
-                        AuditLogger.Info("备用通道空闲，关闭这条连接");
-                        return;
-                    }
-
-                    if (string.IsNullOrWhiteSpace(requestJson))
+                    using var frame = await AgentFrame.ReadRequestAsync(stream, frameBudget, requestIdle.Token);
+                    if (frame is null)
                     {
                         return;
                     }
 
-                    var request = JsonNode.Parse(requestJson) as JsonObject;
-                    if (request is null)
-                    {
-                        WriteResponse(stream, false, "请求不是 JSON 对象", requestIdle.Token);
-                        return;
-                    }
-
-                    var tool = request["tool"]?.GetValue<string>() ?? string.Empty;
-                    var arguments = request["arguments"] as JsonObject ?? new JsonObject();
-                    string? path = null;
-                    try
-                    {
-                        path = arguments["path"]?.GetValue<string>();
-                    }
-                    catch (Exception)
-                    {
-                        path = null;
-                    }
-
-                    AuditLogger.Info($"备用通道 {tool} {path}");
-
-                    // 1.1 回包不能用读请求的令牌：remote_exec 上限 60 分钟，
-                    // 远超这 10 分钟，令牌过期后回包会抛异常，客户端永远等不到响应
-                    var (ok, text) = executor.Execute(tool, arguments);
-                    using var responseWrite = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    responseWrite.CancelAfter(TimeSpan.FromMinutes(2));
-                    WriteResponse(stream, ok, text, responseWrite.Token);
+                    await ProcessRequestAsync(client, stream, frame, executor, cancellationToken);
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                AuditLogger.Info("备用通道已取消或空闲超时，关闭连接");
             }
             catch (Exception exception)
             {
                 AuditLogger.Warn($"备用通道处理连接失败: {exception.Message}");
             }
+            finally
+            {
+                connectionSlots.Release();
+            }
         }
     }
 
-    private static void WriteResponse(Stream stream, bool ok, string text, CancellationToken cancellationToken)
+    private static async Task ProcessRequestAsync(
+        TcpClient client, Stream stream, AgentRequestFrame frame,
+        AgentToolExecutor executor, CancellationToken cancellationToken)
+    {
+        var request = JsonNode.Parse(frame.Json) as JsonObject;
+        if (request is null)
+        {
+            await WriteResponseAsync(stream, false, "请求不是 JSON 对象", cancellationToken);
+            return;
+        }
+
+        var tool = request["tool"]?.GetValue<string>() ?? string.Empty;
+        var arguments = request["arguments"] as JsonObject ?? new JsonObject();
+        var path = arguments["path"] is JsonValue pathValue
+            && pathValue.TryGetValue<string>(out var pathText) ? pathText : null;
+        AuditLogger.Info($"备用通道 {tool} {path}");
+
+        using var execution = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        using var monitorStop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var monitor = WatchDisconnectAsync(client, execution, monitorStop.Token);
+        try
+        {
+            // 1.1 执行时限由工具负责，不复用读请求的空闲超时。
+            var (ok, text) = await Task.Run(() => executor.Execute(tool, arguments, execution.Token), execution.Token);
+            execution.Token.ThrowIfCancellationRequested();
+            using var responseWrite = CancellationTokenSource.CreateLinkedTokenSource(execution.Token);
+            responseWrite.CancelAfter(ResponseWriteTimeoutMilliseconds);
+            await WriteResponseAsync(stream, ok, text, responseWrite.Token);
+        }
+        finally
+        {
+            monitorStop.Cancel();
+            await monitor;
+        }
+    }
+
+    private static async Task WatchDisconnectAsync(
+        TcpClient client, CancellationTokenSource execution, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(250, cancellationToken);
+                if (client.Client.Poll(0, SelectMode.SelectRead) && client.Client.Available == 0)
+                {
+                    AuditLogger.Info("备用通道客户端已断开，取消在途执行");
+                    execution.Cancel();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception exception) when (exception is SocketException or ObjectDisposedException)
+        {
+            execution.Cancel();
+        }
+    }
+
+    private static async Task WriteResponseAsync(Stream stream, bool ok, string text, CancellationToken cancellationToken)
     {
         var response = new JsonObject
         {
             ["ok"] = ok,
             ["text"] = text
         };
-        AgentFrame.WriteAsync(stream, response.ToJsonString(), cancellationToken).GetAwaiter().GetResult();
+        await AgentFrame.WriteAsync(stream, response.ToJsonString(), cancellationToken);
     }
 }
