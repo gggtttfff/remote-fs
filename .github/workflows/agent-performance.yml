@@ -1,0 +1,77 @@
+name: Agent performance baseline
+
+on:
+  push:
+    branches:
+      - benchmarks/agent-performance
+    paths:
+      - '**/*.cs'
+      - '**/*.csproj'
+      - '.github/workflows/agent-performance.yml'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Benchmark workload size
+        type: choice
+        options:
+          - full
+          - smoke
+        default: full
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-performance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: Linux loopback baseline
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+      DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+    steps:
+      - name: Check out benchmark revision
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Publish unchanged Agent implementation
+        run: >
+          dotnet publish RemoteFs.csproj
+          -c Release -r linux-x64 --self-contained true
+          -p:PublishSingleFile=true
+          -p:EnableCompressionInSingleFile=true
+          -p:DebugType=none
+          -o artifacts/agent-benchmark-bin
+
+      - name: Build benchmark driver
+        run: dotnet build benchmarks/AgentPerformance/AgentPerformance.csproj -c Release
+
+      - name: Measure real Agent and MCP requests
+        env:
+          BENCHMARK_PROFILE: ${{ inputs.profile || 'full' }}
+        run: >
+          dotnet benchmarks/AgentPerformance/bin/Release/net9.0/AgentPerformance.dll
+          --agent artifacts/agent-benchmark-bin/RemoteFs
+          --output artifacts/agent-benchmark-results
+          --profile "$BENCHMARK_PROFILE"
+
+      - name: Upload measurements only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/agent-benchmark-results/report.json
+            artifacts/agent-benchmark-results/samples.csv
+            artifacts/agent-benchmark-results/summary.txt
+          if-no-files-found: warn
+          retention-days: 7

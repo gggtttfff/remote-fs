@@ -42,6 +42,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Remove="benchmarks/**/*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- SSH.NET：纯托管 SSH/SFTP 实现，不依赖系统 OpenSSH 客户端。
          固定 2024.2.0：2025/2026 版本的连接与会话 API 有破坏性变更。
          已知告警中 GHSA-q939-rpr3-3284 与 GHSA-mggc-4xg6-vcxf 仅影响 ScpClient，
